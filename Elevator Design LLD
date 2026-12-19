@@ -1,0 +1,396 @@
+// Elevator LLD
+
+/*
+Clarify the problem
+1) Building the system for 0...10 and multiple elevator cars
+2) A hall call will specify  the pickup floor and the direction
+3) Inside the elevator, a person can choose the destination floor
+4) A controller assign elevators to the hall requests
+5) This operation is all in memory
+
+
+Functional Requirement:
+a. accept request
+b. assign an available elevator
+c. accept destination selection
+d. track elevator's current floor, status, direction, pending stops
+e. move elevators
+
+Non functional requirements
+concurrency problem, low waiting time, observability
+
+Out of scope
+sensory work, time between the doors and reopening, motors, capacty
+
+
+Model (nouns):
+ - hall request (pickup floor, direction)
+ - elevator (own its own state, stops and methods)
+ - elevator controller (valdiate and coordinate the whole system)
+ - DispatchStrategy (contract / interface for selecting an elevator)
+ - NearestEligibleElevatorCarStrategy: main concrete logic for assignment
+
+
+Dispatch logic and eligibility
+ - an idle car is allowed
+ - a moving up car for an up request ahead of it
+ - a moving down car for a down request ahead of it
+ - will not think about wait time, traffic priority  
+
+*/
+
+
+import java.util.*;
+
+public class Main {
+
+    enum Direction { UP, DOWN, IDLE }
+    enum ElevatorStatus { MOVING, IDLE, OUT_OF_SERVICE }
+
+    static final class HallRequest {
+        private final int pickupFloor;
+        private final Direction direction;
+
+        HallRequest(int pickupFloor, Direction direction) {
+            if (direction == null || direction == Direction.IDLE) {
+                throw new RuntimeException("Hall direction must be valid");
+            }
+            this.pickupFloor = pickupFloor;
+            this.direction = direction;
+        }
+
+        int getPickupFloor() { return pickupFloor; }
+        Direction getDirection() { return direction; }
+
+    }
+
+    static class Elevator {
+        private final int id;
+        private final int minFloor;
+        private final int maxFloor;
+        private int currentFloor;
+        private Direction direction = Direction.IDLE;
+        private ElevatorStatus status = ElevatorStatus.IDLE;
+        private TreeSet<Integer> stops = new TreeSet<>();
+
+        Elevator(int id, int minFloor, int maxFloor, int current) {
+            if (minFloor > maxFloor || current < minFloor || current > maxFloor) {
+                throw new RuntimeException("Invalid config for elevator");
+            }
+
+            this.id = id;
+            this.minFloor = minFloor;
+            this.maxFloor = maxFloor;
+            this.currentFloor = current;
+
+            System.out.println("[INIT] Elevator " + id +
+                    " created at floor " + current);
+        }
+
+        int getId() { return id; }
+
+        boolean isAvailable() {
+            return status != ElevatorStatus.OUT_OF_SERVICE;
+        }
+
+        boolean canServe(HallRequest request) {
+            if (!isAvailable()) {
+                System.out.println("[CHECK] Elevator " + id + " is unavailable");
+                return false;
+            }
+
+            if (direction == Direction.IDLE) {
+                System.out.println("[CHECK] Elevator " + id + " is IDLE - eligible");
+                return true;
+            }
+
+            if (direction == Direction.UP) {
+                boolean eligible = request.getDirection() == Direction.UP
+                        && request.getPickupFloor() >= currentFloor;
+
+                System.out.println("[CHECK] Elevator " + id +
+                        " moving UP - eligible: " + eligible);
+                return eligible;
+            }
+
+            boolean eligible = request.getDirection() == Direction.DOWN
+                    && request.getPickupFloor() <= currentFloor;
+
+            System.out.println("[CHECK] Elevator " + id +
+                    " moving DOWN - eligible: " + eligible);
+
+            return eligible;
+        }
+
+        void addStop(int floor) {
+            validateFloor(floor);
+
+            if (floor == currentFloor) {
+                System.out.println("[STOP] Elevator " + id +
+                        " is already at floor " + floor);
+                return;
+            }
+
+            boolean added = stops.add(floor);
+
+            if (added) {
+                System.out.println("[STOP ADDED] Elevator " + id +
+                        " -> Floor " + floor);
+            } else {
+                System.out.println("[STOP EXISTS] Floor " + floor +
+                        " already scheduled for Elevator " + id);
+            }
+
+            if (status != ElevatorStatus.OUT_OF_SERVICE) {
+                status = ElevatorStatus.MOVING;
+            }
+        }
+
+        void validateFloor(int floor) {
+            if (floor < minFloor || floor > maxFloor) {
+                throw new RuntimeException("Floor outside configured limits");
+            }
+        }
+
+        void moveOneStep() {
+            if (status == ElevatorStatus.OUT_OF_SERVICE) {
+                System.out.println("[SKIP] Elevator " + id + " is out of service");
+                return;
+            }
+
+            Integer targetFloor = nextStop();
+
+            if (targetFloor == null) {
+                if (status != ElevatorStatus.IDLE) {
+                    System.out.println("[IDLE] Elevator " + id +
+                            " has no pending stops");
+                }
+
+                direction = Direction.IDLE;
+                status = ElevatorStatus.IDLE;
+                return;
+            }
+
+            int previousFloor = currentFloor;
+
+            if (targetFloor > currentFloor) {
+                direction = Direction.UP;
+                currentFloor++;
+            } else if (targetFloor < currentFloor) {
+                direction = Direction.DOWN;
+                currentFloor--;
+            }
+
+            status = ElevatorStatus.MOVING;
+
+            System.out.println("[MOVING] Elevator " + id +
+                    " | " + previousFloor + " -> " + currentFloor +
+                    " | Direction: " + direction +
+                    " | Target: " + targetFloor);
+
+            if (currentFloor == targetFloor) {
+                stops.remove(currentFloor);
+
+                System.out.println("[ARRIVED] Elevator " + id +
+                        " reached floor " + currentFloor);
+
+                if (stops.isEmpty()) {
+                    direction = Direction.IDLE;
+                    status = ElevatorStatus.IDLE;
+
+                    System.out.println("[IDLE] Elevator " + id +
+                            " is now idle");
+                }
+            }
+
+            if (!stops.isEmpty() && !hasStopAheadInCurrentDirection()) {
+                Direction oldDirection = direction;
+
+                direction = direction == Direction.UP
+                        ? Direction.DOWN : Direction.UP;
+
+                System.out.println("[DIRECTION CHANGE] Elevator " + id +
+                        " | " + oldDirection + " -> " + direction);
+            }
+        }
+
+        boolean hasStopAheadInCurrentDirection() {
+            return direction == Direction.UP
+                    ? stops.higher(currentFloor) != null
+                    : direction == Direction.DOWN && stops.lower(currentFloor) != null;
+        }
+
+        Integer nextStop() {
+            if (stops.isEmpty()) return null;
+
+            if (direction == Direction.UP) {
+                Integer ahead = stops.higher(currentFloor);
+                if (ahead != null) return ahead;
+                return stops.lower(currentFloor);
+            }
+
+            if (direction == Direction.DOWN) {
+                Integer ahead = stops.lower(currentFloor);
+                if (ahead != null) return ahead;
+                return stops.higher(currentFloor);
+            }
+
+            return stops.stream()
+                    .min(Comparator.comparingInt(this::distanceTo))
+                    .orElse(null);
+        }
+
+        int distanceTo(int floor) {
+            return Math.abs(currentFloor - floor);
+        }
+
+        void printStatus() {
+            System.out.println("[STATUS] Elevator " + id +
+                    " | Floor: " + currentFloor +
+                    " | Direction: " + direction +
+                    " | Status: " + status +
+                    " | Pending Stops: " + stops);
+        }
+    }
+
+    interface DispatchStrategy {
+        Elevator assign(List<Elevator> elevators, HallRequest request);
+    }
+
+    static class NearestEligibleElevatorCarStrategy
+            implements DispatchStrategy {
+
+        @Override
+        public Elevator assign(List<Elevator> elevators, HallRequest request) {
+
+            System.out.println("\n[DISPATCH] Finding elevator for " + request);
+
+            return elevators.stream()
+                    .filter(Elevator::isAvailable)
+                    .filter(e -> e.canServe(request))
+                    .min(Comparator.comparingInt(
+                            e -> e.distanceTo(request.getPickupFloor())))
+                    .orElseThrow(() ->
+                            new RuntimeException("No elevator available"));
+        }
+    }
+
+    static class ElevatorController {
+        private final List<Elevator> elevators;
+        private final DispatchStrategy strategy;
+        private final int minFloor;
+        private final int maxFloor;
+
+        ElevatorController(List<Elevator> elevators,
+                           DispatchStrategy strategy,
+                           int min, int max) {
+
+            this.elevators = elevators;
+            this.strategy = strategy;
+            this.minFloor = min;
+            this.maxFloor = max;
+        }
+
+        Elevator requestElevator(int floor, Direction direction) {
+
+            System.out.println("\n========== NEW HALL REQUEST ==========");
+            System.out.println("[REQUEST] Floor: " + floor +
+                    " | Direction: " + direction);
+
+            validateFloor(floor);
+
+            if ((floor == maxFloor && direction == Direction.UP)
+                    || (floor == minFloor && direction == Direction.DOWN)) {
+                throw new RuntimeException("Invalid request");
+            }
+
+            HallRequest req = new HallRequest(floor, direction);
+
+            Elevator selected = strategy.assign(elevators, req);
+
+            System.out.println("[ASSIGNED] Elevator " + selected.getId() +
+                    " selected for pickup at floor " + floor);
+
+            selected.addStop(floor);
+
+            return selected;
+        }
+
+        void selectDestination(int elevatorId, int destinationFloor) {
+
+            System.out.println("\n========== DESTINATION SELECTION ==========");
+            System.out.println("[DESTINATION] Elevator " + elevatorId +
+                    " -> Floor " + destinationFloor);
+
+            validateFloor(destinationFloor);
+
+            Elevator elevator = elevators.stream()
+                    .filter(e -> e.getId() == elevatorId)
+                    .findFirst()
+                    .orElseThrow(() ->
+                            new RuntimeException("Invalid elevator id"));
+
+            elevator.addStop(destinationFloor);
+        }
+
+        void moveAllElevatorsOneStep() {
+            elevators.forEach(Elevator::moveOneStep);
+        }
+
+        void printAllStatus() {
+            System.out.println("\n--- CURRENT ELEVATOR STATUS ---");
+            elevators.forEach(Elevator::printStatus);
+        }
+
+        void validateFloor(int floor) {
+            if (floor < minFloor || floor > maxFloor) {
+                throw new RuntimeException("Floor outside configured limits");
+            }
+        }
+    }
+
+    public static void main(String[] args) {
+
+        System.out.println("========== ELEVATOR SYSTEM STARTED ==========");
+
+        List<Elevator> elevators = List.of(
+                new Elevator(1, 0, 10, 2),
+                new Elevator(2, 0, 10, 1),
+                new Elevator(3, 0, 10, 0)
+        );
+
+        ElevatorController controller =
+                new ElevatorController(
+                        elevators,
+                        new NearestEligibleElevatorCarStrategy(),
+                        0, 10
+                );
+
+        controller.printAllStatus();
+
+        // STEP 1: User requests elevator at floor 3, going UP.
+        Elevator elevator =
+                controller.requestElevator(3, Direction.UP);
+
+        // STEP 2: Simulate elevator movement towards pickup floor.
+        System.out.println("\n========== MOVING TOWARDS PICKUP ==========");
+
+        for (int i = 0; i < 3; i++) {
+            controller.moveAllElevatorsOneStep();
+            controller.printAllStatus();
+        }
+
+        // STEP 3: Passenger enters and selects destination floor 7.
+        controller.selectDestination(elevator.getId(), 7);
+
+        // STEP 4: Simulate movement towards destination.
+        System.out.println("\n========== MOVING TOWARDS DESTINATION ==========");
+
+        for (int i = 0; i < 4; i++) {
+            controller.moveAllElevatorsOneStep();
+            controller.printAllStatus();
+        }
+
+        System.out.println("\n========== ELEVATOR SYSTEM COMPLETED ==========");
+    }
+}
